@@ -5,6 +5,14 @@ import GameCard from '../components/GameCard'
 import type { Game, Week } from '../types'
 import { groupByDay } from '../utils/groupByDay'
 
+// Mirrors the backend's pickGraceMinutes (internal/db/queries/picks.go) —
+// keep in sync so the UI's locked state matches what the API will actually accept.
+const PICK_GRACE_MS = 15 * 60 * 1000
+
+function isLocked(game: Game): boolean {
+  return Date.now() > new Date(game.kickoff_at).getTime() + PICK_GRACE_MS
+}
+
 function sectionLabel(day: string, games: Game[]): string {
   const date = new Date(games[0].kickoff_at).toLocaleDateString('en-US', {
     month: 'long',
@@ -78,7 +86,7 @@ export default function Picks() {
     setDraft((prev) => {
       const next = { ...prev }
       for (const game of games) {
-        const locked = Date.now() > new Date(game.kickoff_at).getTime()
+        const locked = isLocked(game)
         if (locked) continue
         if (game.spread == null || game.spread === 0) continue
         next[game.id] = game.spread < 0 ? 'home' : 'away'
@@ -132,13 +140,12 @@ export default function Picks() {
 
   // Submitted confirmation screen
   if (submitted && !editing) {
-    const now = Date.now()
     const pickedCount = Object.keys(draft).length
     // Only games that haven't kicked off yet are actually actionable — a
     // missed game that already locked can't be picked anymore, so it
     // shouldn't be presented as something the user still needs to do.
-    const openGames = games.filter((g) => now <= new Date(g.kickoff_at).getTime())
-    const lockedGames = games.filter((g) => now > new Date(g.kickoff_at).getTime())
+    const openGames = games.filter((g) => !isLocked(g))
+    const lockedGames = games.filter((g) => isLocked(g))
     const openMissing = openGames.filter((g) => !draft[g.id]).length
     const lockedMissed = lockedGames.filter((g) => !draft[g.id]).length
     const complete = openMissing === 0
@@ -226,7 +233,7 @@ export default function Picks() {
                   key={game.id}
                   game={game}
                   selected={draft[game.id] ?? null}
-                  locked={Date.now() > new Date(game.kickoff_at).getTime()}
+                  locked={isLocked(game)}
                   onSelect={handleSelect}
                 />
               ))}

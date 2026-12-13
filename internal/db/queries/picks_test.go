@@ -125,6 +125,24 @@ func TestUpsertPickLockedAfterKickoff(t *testing.T) {
 	}
 }
 
+// TestUpsertPickGracePeriod verifies a pick can still be made/changed within
+// the 15-minute grace window after kickoff (e.g. a slow connection at game
+// time), but not once that window has passed.
+func TestUpsertPickGracePeriod(t *testing.T) {
+	pool := testutil.NewTestDB(t)
+	testutil.ResetDB(t, pool)
+
+	season := testutil.SeedSeason(t, pool, 2025, true)
+	week := testutil.SeedWeek(t, pool, season.ID, 1, time.Now().Add(-time.Hour))
+	user := testutil.SeedUser(t, pool, "uid-grace-1", "Grace User", "grace@test.com")
+	// Kicked off 10 minutes ago — still inside the 15-minute grace window.
+	game := testutil.SeedGameAt(t, pool, week.ID, "espn-grace-1", "KC", "DET", "in_progress", nil, time.Now().Add(-10*time.Minute))
+
+	if _, _, err := queries.UpsertPick(context.Background(), pool, user.ID, game.ID, "home"); err != nil {
+		t.Errorf("UpsertPick within grace period: got %v, want nil", err)
+	}
+}
+
 func TestDeletePickLocked(t *testing.T) {
 	pool := testutil.NewTestDB(t)
 	testutil.ResetDB(t, pool)

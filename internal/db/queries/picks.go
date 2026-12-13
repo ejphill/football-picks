@@ -13,6 +13,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// pickGraceMinutes lets a pick still be made/changed for a short window
+// after kickoff — covers someone hitting submit right as a game starts
+// (slow connection, etc.) without opening the door to picking based on
+// how the game's actually going.
+const pickGraceMinutes = 15
+
 var ErrPickNotFound = errors.New("pick not found")
 
 // lock check is inside the query, so there's no TOCTOU window
@@ -62,14 +68,14 @@ func UpsertPick(ctx context.Context, pool *pgxpool.Pool, userID, gameID uuid.UUI
 		       CASE WHEN g.status = 'final' THEN $3::text = g.winner ELSE NULL END
 		FROM games g
 		WHERE g.id = $2
-		  AND g.kickoff_at > NOW()
+		  AND g.kickoff_at + ($4 * INTERVAL '1 minute') > NOW()
 		  AND g.included_in_picks = TRUE
 		ON CONFLICT (user_id, game_id) DO UPDATE SET
 		    picked_team = EXCLUDED.picked_team,
 		    is_correct  = EXCLUDED.is_correct,
 		    updated_at  = NOW()
 		RETURNING id, user_id, game_id, picked_team, is_correct, created_at, updated_at, (xmax = 0)
-	`, userID, gameID, pickedTeam).Scan(
+	`, userID, gameID, pickedTeam, pickGraceMinutes).Scan(
 		&p.ID, &p.UserID, &p.GameID, &p.PickedTeam, &p.IsCorrect, &p.CreatedAt, &p.UpdatedAt, &created,
 	)
 	if err == nil {
@@ -83,8 +89,8 @@ func UpsertPick(ctx context.Context, pool *pgxpool.Pool, userID, gameID uuid.UUI
 	// from picks. Check on the error path so the happy path stays one query.
 	var kickedOff, notIncluded bool
 	scanErr := pool.QueryRow(ctx,
-		`SELECT kickoff_at <= NOW(), NOT included_in_picks FROM games WHERE id = $1`,
-		gameID).Scan(&kickedOff, &notIncluded)
+		`SELECT kickoff_at + ($2 * INTERVAL '1 minute') <= NOW(), NOT included_in_picks FROM games WHERE id = $1`,
+		gameID, pickGraceMinutes).Scan(&kickedOff, &notIncluded)
 	if errors.Is(scanErr, pgx.ErrNoRows) {
 		return nil, false, pgx.ErrNoRows
 	}
@@ -102,8 +108,8 @@ func DeletePick(ctx context.Context, pool *pgxpool.Pool, userID, gameID uuid.UUI
 		WHERE picks.user_id = $1
 		  AND picks.game_id = $2
 		  AND g.id = $2
-		  AND g.kickoff_at > NOW()
-	`, userID, gameID)
+		  AND g.kickoff_at + ($3 * INTERVAL '1 minute') > NOW()
+	`, userID, gameID, pickGraceMinutes)
 	if err != nil {
 		return fmt.Errorf("delete pick: %w", err)
 	}
@@ -118,7 +124,7 @@ func DeletePick(ctx context.Context, pool *pgxpool.Pool, userID, gameID uuid.UUI
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrPickNotFound
 	}
-	if kickoffAt.Valid && kickoffAt.Time.Before(time.Now()) {
+	if kickoffAt.Valid && kickoffAt.Time.Add(pickGraceMinutes*time.Minute).Before(time.Now()) {
 		return ErrPickLocked
 	}
 	return ErrPickNotFound
