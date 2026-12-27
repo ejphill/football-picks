@@ -223,6 +223,49 @@ func TestScorePicks_UpdatesIsCorrect(t *testing.T) {
 	}
 }
 
+// TestScorePicks_NoRewriteWhenUnchanged verifies an already-correctly-scored
+// pick isn't rewritten on a re-run, but is re-scored if the winner changes.
+func TestScorePicks_NoRewriteWhenUnchanged(t *testing.T) {
+	pool := testutil.NewTestDB(t)
+	testutil.ResetDB(t, pool)
+
+	season := testutil.SeedSeason(t, pool, 2025, true)
+	week := testutil.SeedWeek(t, pool, season.ID, 1, time.Now().Add(-time.Hour))
+	u := testutil.SeedUser(t, pool, "uid-sp-3", "RerunUser", "rerunuser@test.com")
+	winner := "home"
+	game := testutil.SeedGame(t, pool, week.ID, "espn-sp-3", "KC", "DET", "final", &winner)
+	testutil.SeedPick(t, pool, u.ID, game.ID, "home")
+
+	ctx := context.Background()
+	if err := queries.ScorePicks(ctx, pool); err != nil {
+		t.Fatalf("ScorePicks: %v", err)
+	}
+	var first time.Time
+	pool.QueryRow(ctx, `SELECT updated_at FROM picks WHERE user_id=$1 AND game_id=$2`, u.ID, game.ID).Scan(&first)
+
+	// Bump the game's updated_at as a sync would; the result hasn't changed.
+	pool.Exec(ctx, `UPDATE games SET updated_at = NOW() WHERE id = $1`, game.ID)
+	if err := queries.ScorePicks(ctx, pool); err != nil {
+		t.Fatalf("ScorePicks rerun: %v", err)
+	}
+	var second time.Time
+	pool.QueryRow(ctx, `SELECT updated_at FROM picks WHERE user_id=$1 AND game_id=$2`, u.ID, game.ID).Scan(&second)
+	if !second.Equal(first) {
+		t.Errorf("unchanged pick was rewritten: updated_at %v -> %v", first, second)
+	}
+
+	// A stat correction flips the winner — the pick must be re-scored.
+	pool.Exec(ctx, `UPDATE games SET winner = 'away' WHERE id = $1`, game.ID)
+	if err := queries.ScorePicks(ctx, pool); err != nil {
+		t.Fatalf("ScorePicks after winner change: %v", err)
+	}
+	var isCorrect *bool
+	pool.QueryRow(ctx, `SELECT is_correct FROM picks WHERE user_id=$1 AND game_id=$2`, u.ID, game.ID).Scan(&isCorrect)
+	if isCorrect == nil || *isCorrect {
+		t.Errorf("after winner flip, is_correct = %v, want false", isCorrect)
+	}
+}
+
 // TestScorePicks_SkipsExcludedGames verifies that a pick on a game an admin
 // has excluded from picks never gets scored at all — ScorePicks shouldn't
 // rely on every downstream reader to filter it back out.
